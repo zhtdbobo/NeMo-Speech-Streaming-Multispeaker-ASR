@@ -1,5 +1,6 @@
 import gradio as gr
 from gradio import networking
+from huggingface_hub import hf_hub_download
 import numpy as np
 import re
 import copy
@@ -47,6 +48,10 @@ START_TIME_OFFSET_EXAMPLES: float = -1.6 # seconds
 START_TIME_OFFSET_FILE_UPLOAD: float = -0.8 # seconds
 DEFAULT_DIAR_MODEL = "nvidia/Nemotron-3-Diarization"
 DEFAULT_ASR_MODEL = "nvidia/nemotron-3.5-asr-streaming-0.6b"
+SPACE_CHECKPOINT_FILENAMES = {
+    DEFAULT_DIAR_MODEL: "Nemotron-3-Diarization.nemo",
+    DEFAULT_ASR_MODEL: "nemotron-3.5-asr-streaming-0.6b.nemo",
+}
 DEFAULT_TARGET_LANG = "auto"
 LEFT_CONTEXT_SIZE = 56
 RIGHT_CONTEXT_SIZE = 13
@@ -102,6 +107,24 @@ def parse_arguments():
     )
     return parser.parse_args()
 
+
+def prefetch_space_checkpoint(model_reference):
+    """Download large Hub checkpoints before a ZeroGPU request acquires a GPU."""
+    checkpoint_filename = SPACE_CHECKPOINT_FILENAMES.get(model_reference)
+    if not os.environ.get("SPACE_ID") or checkpoint_filename is None:
+        return model_reference
+
+    print(
+        f"[MODEL PREFETCH] Downloading {model_reference}/{checkpoint_filename} during startup...",
+        flush=True,
+    )
+    checkpoint_path = hf_hub_download(
+        repo_id=model_reference,
+        filename=checkpoint_filename,
+    )
+    print(f"[MODEL PREFETCH] Ready: {checkpoint_path}", flush=True)
+    return checkpoint_path
+
 # Parse command line arguments
 args = parse_arguments()
 
@@ -116,6 +139,8 @@ args.asr_model = resolve_model_reference(
     model_label="ASR",
     local_extensions=ASR_LOCAL_MODEL_EXTENSIONS,
 )
+args.diar_model = prefetch_space_checkpoint(args.diar_model)
+args.asr_model = prefetch_space_checkpoint(args.asr_model)
 
 ATT_CONTEXT_SIZE = [LEFT_CONTEXT_SIZE, RIGHT_CONTEXT_SIZE]
 
