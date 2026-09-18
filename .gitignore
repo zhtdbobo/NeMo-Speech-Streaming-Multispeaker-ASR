@@ -1,0 +1,6 @@
+__pycache__/
+.gradio/
+tmp/
+NeMo-Speech
+audio_data/*
+!audio_data/NV-EN-SS15-CONVO37_mixed_1082.28-1202.28.wav
