@@ -183,10 +183,12 @@ def render_diarization_state(diar_state, config):
     """Render Sortformer's speaker cache, FIFO, and current chunk predictions."""
     num_speakers = int(config.max_num_of_spks)
     default_chunk_len = config.att_context_size[1] + 1
+    default_spkcache_len = config.spkcache_len or config.spkcache_update_period or 1
+    default_fifo_len = config.fifo_len or 1
     capacities = (
         diar_state.get("capacities", {})
         if diar_state is not None
-        else {"spkcache": config.spkcache_len, "fifo": config.fifo_len, "chunk": default_chunk_len}
+        else {"spkcache": default_spkcache_len, "fifo": default_fifo_len, "chunk": default_chunk_len}
     )
     valid_frames = diar_state.get("valid_frames", {}) if diar_state is not None else {}
 
