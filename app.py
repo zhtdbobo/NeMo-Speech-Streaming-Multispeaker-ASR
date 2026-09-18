@@ -41,7 +41,7 @@ FILE_PROCESSING_STOPPED = threading.Event()
 FILE_PROCESSING_STOPPED.set()
 MICROPHONE_PROCESSING_ENABLED: bool = False
 MICROPHONE_PROCESSING_LOCK = threading.Lock()
-GPU_DURATION_SECONDS = int(os.environ.get("SPACES_GPU_DURATION", "120"))
+GPU_DURATION_SECONDS = int(os.environ.get("SPACES_GPU_DURATION", "300"))
 CONFIG_RENEWED_FLAG: bool = False
 START_TIME_OFFSET_EXAMPLES: float = -1.6 # seconds
 START_TIME_OFFSET_FILE_UPLOAD: float = -0.8 # seconds
@@ -165,19 +165,22 @@ session_mic = StreamingSession()
 session_file = StreamingSession()
 MODEL_INIT_LOCK = threading.Lock()
 MODELS_INITIALIZED = False
+MIC_SESSION_INITIALIZED = False
+FILE_SESSION_INITIALIZED = False
 MAX_NUM_OF_SPEAKERS = min(config_mic.max_num_of_spks, config_file.max_num_of_spks)
 
 
-def ensure_sessions_initialized(reload=False):
+def ensure_sessions_initialized(reload=False, load_mic=True, load_file=True):
     """Load or reload ASR/diarization sessions on demand."""
-    global MODELS_INITIALIZED
+    global MODELS_INITIALIZED, MIC_SESSION_INITIALIZED, FILE_SESSION_INITIALIZED
     with MODEL_INIT_LOCK:
-        should_reload = reload and MODELS_INITIALIZED
-        if MODELS_INITIALIZED and not reload:
-            return
-        session_mic.setup_streaming_session(config_mic, reload=should_reload)
-        session_file.setup_streaming_session(config_file, reload=should_reload)
-        MODELS_INITIALIZED = True
+        if load_mic and (reload or not MIC_SESSION_INITIALIZED):
+            session_mic.setup_streaming_session(config_mic, reload=MIC_SESSION_INITIALIZED)
+            MIC_SESSION_INITIALIZED = True
+        if load_file and (reload or not FILE_SESSION_INITIALIZED):
+            session_file.setup_streaming_session(config_file, reload=FILE_SESSION_INITIALIZED)
+            FILE_SESSION_INITIALIZED = True
+        MODELS_INITIALIZED = MIC_SESSION_INITIALIZED or FILE_SESSION_INITIALIZED
 
 def render_diarization_state(diar_state, config):
     """Render Sortformer's speaker cache, FIFO, and current chunk predictions."""
@@ -228,10 +231,11 @@ def format_transcript(text):
         return ""
 
     single_speaker_mode = False
-    if MODELS_INITIALIZED:
+    if MIC_SESSION_INITIALIZED and session_mic.multispk_asr_streamer is not None:
+        single_speaker_mode = session_mic.multispk_asr_streamer._single_speaker_mode
+    if FILE_SESSION_INITIALIZED and session_file.multispk_asr_streamer is not None:
         single_speaker_mode = (
-            session_mic.multispk_asr_streamer._single_speaker_mode
-            or session_file.multispk_asr_streamer._single_speaker_mode
+            single_speaker_mode or session_file.multispk_asr_streamer._single_speaker_mode
         )
     current_color = "#76B900" if single_speaker_mode else "#A8A8A8"
 
@@ -385,7 +389,7 @@ def update_config_for_file(evt: gr.SelectData, state=None):
 
 def file_processing(filepath, state, file_upload=False, start_time_offset=0.0):
     """Handles file uploads and processes the audio in chunks with real-time simulation."""
-    ensure_sessions_initialized()
+    ensure_sessions_initialized(load_mic=False, load_file=True)
     print(f"[DEBUG] file_processing() FIRST LINE: filepath: {filepath}, state[is_playing]: {state.get('is_playing', False)}, file_upload: {file_upload}")
     if not filepath or state.get("should_stop", False):
         yield state, state["diar_html"], format_transcript(state.get("full_transcript", ""))
@@ -529,7 +533,7 @@ async def show_progress_bar_with_sleep(filepath, num_steps=500, seconds_per_mb=0
 
 async def file_processing_example_click_async(filepath, state, start_time_offset=0.0):
     """Async wrapper for file_processing with pause/resume support (doesn't update audio component)."""
-    ensure_sessions_initialized()
+    ensure_sessions_initialized(load_mic=False, load_file=True)
     state["should_stop"] = False
     state["is_playing"] = False  
     state["pause_start_time"] = None
@@ -764,7 +768,6 @@ def example_selection_stop_file_processing(state, filepath):
 
 def file_upload_stop_file_processing(state):
     """Stops file processing when audio is cleared and prepares for new file."""
-    ensure_sessions_initialized()
     state["mode"] = "idle"
     state["last_processed_file"] = None
     state["is_playing"] = False
@@ -772,7 +775,8 @@ def file_upload_stop_file_processing(state):
     global RUDE_LOOP_STOP
     RUDE_LOOP_STOP = True
     ### if session_file is not None, reset the buffer and delete the session
-    session_file.reset_buffer()
+    if FILE_SESSION_INITIALIZED:
+        session_file.reset_buffer()
     time.sleep(1.7)  # Give time for loop to stop
     RUDE_LOOP_STOP = False  # Reset for next processing
     state["should_stop"] = False
@@ -780,7 +784,6 @@ def file_upload_stop_file_processing(state):
 
 def stop_file_processing_example(state):
     """Stops file processing when audio is cleared."""
-    ensure_sessions_initialized()
     state["mode"] = "idle"
     state["last_processed_file"] = None
     print(f"[DEBUG] global RUDE_LOOP_STOP is set to True")
@@ -788,7 +791,8 @@ def stop_file_processing_example(state):
     RUDE_LOOP_STOP = True
     processing_stopped = FILE_PROCESSING_STOPPED.wait(timeout=5.0)
     if processing_stopped:
-        session_file.reset_buffer()
+        if FILE_SESSION_INITIALIZED:
+            session_file.reset_buffer()
         RUDE_LOOP_STOP = False
     else:
         print("[WARN] Timed out waiting for file processing to stop; buffer reset was skipped.")
@@ -825,7 +829,6 @@ def hide_examples_panel():
 @spaces.GPU(duration=GPU_DURATION_SECONDS)
 def reset_on_tab_switch(state):
     """Stop active processing and recreate both streaming instances."""
-    ensure_sessions_initialized()
     global MICROPHONE_PROCESSING_ENABLED, RUDE_LOOP_STOP
     RUDE_LOOP_STOP = True
     MICROPHONE_PROCESSING_ENABLED = False
@@ -833,10 +836,12 @@ def reset_on_tab_switch(state):
     if not processing_stopped:
         print("[WARN] Timed out waiting for file processing during tab switch.")
 
-    with MICROPHONE_PROCESSING_LOCK:
-        session_mic.setup_streaming_session(config_mic, reload=True)
+    if MIC_SESSION_INITIALIZED:
+        with MICROPHONE_PROCESSING_LOCK:
+            session_mic.setup_streaming_session(config_mic, reload=True)
     if processing_stopped:
-        session_file.setup_streaming_session(config_file, reload=True)
+        if FILE_SESSION_INITIALIZED:
+            session_file.setup_streaming_session(config_file, reload=True)
         RUDE_LOOP_STOP = False
 
     fresh_state, diar_html_output, transcript_html, _ = load_and_reset()
@@ -877,7 +882,7 @@ def trigger_end_of_file_flag(state):
 @spaces.GPU(duration=GPU_DURATION_SECONDS)
 def start_stream_processing(state):
     """Initiates stream processing mode."""
-    ensure_sessions_initialized()
+    ensure_sessions_initialized(load_mic=True, load_file=False)
     global MICROPHONE_PROCESSING_ENABLED
     print(f"[DEBUG] start_stream_processing() CALLED - mode before: {state.get('mode', 'None')}")
     MICROPHONE_PROCESSING_ENABLED = True
@@ -896,7 +901,7 @@ def start_stream_processing(state):
 @spaces.GPU(duration=GPU_DURATION_SECONDS)
 def toggle_microphone_pause(state):
     """Pause or resume microphone transcription while recording continues."""
-    ensure_sessions_initialized()
+    ensure_sessions_initialized(load_mic=True, load_file=False)
     if state.get("mode") != "stream":
         return (
             state,
@@ -928,7 +933,7 @@ def toggle_microphone_pause(state):
 @spaces.GPU(duration=GPU_DURATION_SECONDS)
 def stop_stream_processing(state):
     """Stops stream processing mode."""
-    ensure_sessions_initialized()
+    ensure_sessions_initialized(load_mic=True, load_file=False)
     global MICROPHONE_PROCESSING_ENABLED
     print(f"[DEBUG] stop_stream_processing() CALLED - mode before: {state.get('mode', 'None')}")
     MICROPHONE_PROCESSING_ENABLED = False
@@ -954,7 +959,7 @@ def stop_stream_processing(state):
 @spaces.GPU(duration=GPU_DURATION_SECONDS)
 def stream_processing(state, audio_data):
     """Handles microphone streaming."""
-    ensure_sessions_initialized()
+    ensure_sessions_initialized(load_mic=True, load_file=False)
     # Initialize state if it's None or doesn't have required fields
     if state is None:
         state = {"mode": "stream", "full_transcript": "", "diar_html_initial": ""}
@@ -1072,7 +1077,6 @@ def reload_models(
     sent_break_sec,
 ):
     """Reloads the streaming session with new configurations."""
-    ensure_sessions_initialized()
     try:
         num_speakers = min(int(num_speakers), MAX_NUM_OF_SPEAKERS)
         if single_speaker_mode:
@@ -1104,25 +1108,28 @@ def reload_models(
         config_file.cache_gating = cache_gating
         config_file.binary_diar_preds = binary_diar
 
-        # Reload the session with new configuration
-        with MICROPHONE_PROCESSING_LOCK:
-            session_mic.setup_streaming_session(config_mic, reload=True)
-        session_file.setup_streaming_session(config_file, reload=True)
+        # Reload only sessions that are already resident. Config changes made
+        # before first use are picked up by the corresponding lazy load.
+        if MIC_SESSION_INITIALIZED:
+            with MICROPHONE_PROCESSING_LOCK:
+                session_mic.setup_streaming_session(config_mic, reload=True)
+        if FILE_SESSION_INITIALIZED:
+            session_file.setup_streaming_session(config_file, reload=True)
 
         # Assert all these parameters are in session_file.multispk_asr_streamer
-        assert session_file.multispk_asr_streamer._att_context_size == [LEFT_CONTEXT_SIZE, streaming_chunk_size], f"session_file.multispk_asr_streamer._att_context_size: {session_file.multispk_asr_streamer._att_context_size} != [LEFT_CONTEXT_SIZE, streaming_chunk_size]: {streaming_chunk_size}"
-        assert session_file.multispk_asr_streamer._single_speaker_mode == single_speaker_mode, f"session_file.multispk_asr_streamer._single_speaker_mode: {session_file.multispk_asr_streamer._single_speaker_mode} != single_speaker_mode: {single_speaker_mode}"
-        assert session_file.multispk_asr_streamer._max_num_of_spks == num_speakers, f"session_file.multispk_asr_streamer._max_num_of_spks: {session_file.multispk_asr_streamer._max_num_of_spks} != num_speakers: {num_speakers}"
-        assert session_file.multispk_asr_streamer._sent_break_sec == sent_break_sec, f"session_file.multispk_asr_streamer._sent_break_sec: {session_file.multispk_asr_streamer._sent_break_sec} != sent_break_sec: {sent_break_sec}"
-        assert session_file.multispk_asr_streamer._cache_gating == cache_gating, f"session_file.multispk_asr_streamer._cache_gating: {session_file.multispk_asr_streamer._cache_gating} != cache_gating: {cache_gating}"
-        assert session_file.multispk_asr_streamer._binary_diar_preds == binary_diar, f"session_file.multispk_asr_streamer._binary_diar_preds: {session_file.multispk_asr_streamer._binary_diar_preds} != binary_diar: {binary_diar}"
-
-        assert session_mic.multispk_asr_streamer._att_context_size == [LEFT_CONTEXT_SIZE, streaming_chunk_size], f"session_mic.multispk_asr_streamer._att_context_size: {session_mic.multispk_asr_streamer._att_context_size} != [LEFT_CONTEXT_SIZE, streaming_chunk_size]: {streaming_chunk_size}"
-        assert session_mic.multispk_asr_streamer._single_speaker_mode == single_speaker_mode, f"session_mic.multispk_asr_streamer._single_speaker_mode: {session_mic.multispk_asr_streamer._single_speaker_mode} != single_speaker_mode: {single_speaker_mode}"
-        assert session_mic.multispk_asr_streamer._max_num_of_spks == num_speakers, f"session_mic.multispk_asr_streamer._max_num_of_spks: {session_mic.multispk_asr_streamer._max_num_of_spks} != num_speakers: {num_speakers}"
-        assert session_mic.multispk_asr_streamer._sent_break_sec == sent_break_sec, f"session_mic.multispk_asr_streamer._sent_break_sec: {session_mic.multispk_asr_streamer._sent_break_sec} != sent_break_sec: {sent_break_sec}"
-        assert session_mic.multispk_asr_streamer._cache_gating == cache_gating, f"session_mic.multispk_asr_streamer._cache_gating: {session_mic.multispk_asr_streamer._cache_gating} != cache_gating: {cache_gating}"
-        assert session_mic.multispk_asr_streamer._binary_diar_preds == binary_diar, f"session_mic.multispk_asr_streamer._binary_diar_preds: {session_mic.multispk_asr_streamer._binary_diar_preds} != binary_diar: {binary_diar}"
+        for session, initialized in (
+            (session_file, FILE_SESSION_INITIALIZED),
+            (session_mic, MIC_SESSION_INITIALIZED),
+        ):
+            if not initialized:
+                continue
+            streamer = session.multispk_asr_streamer
+            assert streamer._att_context_size == [LEFT_CONTEXT_SIZE, streaming_chunk_size]
+            assert streamer._single_speaker_mode == single_speaker_mode
+            assert streamer._max_num_of_spks == num_speakers
+            assert streamer._sent_break_sec == sent_break_sec
+            assert streamer._cache_gating == cache_gating
+            assert streamer._binary_diar_preds == binary_diar
 
         _, _, _, status_textbox_html = load_and_reset()
         return status_textbox_html
@@ -1154,14 +1161,21 @@ def get_text_box_html(
 
 def load_and_reset():
     """Resets the UI state on page load."""
-    if MODELS_INITIALIZED:
-        AUDIO_PRE_LOADING = session_file._audio_pre_loading
-        STREAMING_CHUNK_SIZE = session_file.multispk_asr_streamer._att_context_size[1]
-        SINGLE_SPEAKER_MODE = 'ON' if session_file.multispk_asr_streamer._single_speaker_mode else 'OFF'
-        NUMBER_OF_SPEAKERS = f"{session_file.multispk_asr_streamer._max_num_of_spks}"
-        TEXT_BREAK_SILENCE = f"{session_file.multispk_asr_streamer._sent_break_sec} seconds"
-        CACHE_GATING_STATUS = 'ON' if session_file.multispk_asr_streamer._cache_gating else 'OFF'
-        BINARY_DIAR_PREDICTION_STATUS = 'ON' if session_file.multispk_asr_streamer._binary_diar_preds else 'OFF'
+    initialized_session = None
+    if FILE_SESSION_INITIALIZED:
+        initialized_session = session_file
+    elif MIC_SESSION_INITIALIZED:
+        initialized_session = session_mic
+
+    if initialized_session is not None:
+        streamer = initialized_session.multispk_asr_streamer
+        AUDIO_PRE_LOADING = initialized_session._audio_pre_loading
+        STREAMING_CHUNK_SIZE = streamer._att_context_size[1]
+        SINGLE_SPEAKER_MODE = 'ON' if streamer._single_speaker_mode else 'OFF'
+        NUMBER_OF_SPEAKERS = f"{streamer._max_num_of_spks}"
+        TEXT_BREAK_SILENCE = f"{streamer._sent_break_sec} seconds"
+        CACHE_GATING_STATUS = 'ON' if streamer._cache_gating else 'OFF'
+        BINARY_DIAR_PREDICTION_STATUS = 'ON' if streamer._binary_diar_preds else 'OFF'
     else:
         AUDIO_PRE_LOADING = config_file.audio_pre_loading
         STREAMING_CHUNK_SIZE = config_file.att_context_size[1]
