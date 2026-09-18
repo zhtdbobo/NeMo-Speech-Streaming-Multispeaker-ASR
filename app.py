@@ -33,8 +33,8 @@ MICROPHONE_PROCESSING_LOCK = threading.Lock()
 CONFIG_RENEWED_FLAG: bool = False
 START_TIME_OFFSET_EXAMPLES: float = -1.6 # seconds
 START_TIME_OFFSET_FILE_UPLOAD: float = -0.8 # seconds
-DEFAULT_DIAR_MODEL = "/pool/hf_models/Nemotron-3-Diarization/Nemotron-3-Diarization.nemo"
-DEFAULT_ASR_MODEL = "/pool/hf_models/nemotron-3.5-asr-streaming-0.6b/nemotron-3.5-asr-streaming-0.6b.nemo"
+DEFAULT_DIAR_MODEL = "nvidia/Nemotron-3-Diarization"
+DEFAULT_ASR_MODEL = "nvidia/nemotron-3.5-asr-streaming-0.6b"
 DEFAULT_TARGET_LANG = "auto"
 LEFT_CONTEXT_SIZE = 56
 RIGHT_CONTEXT_SIZE = 13
@@ -1912,7 +1912,9 @@ with gr.Blocks(
     demo.load(fn=load_and_reset, outputs=[state, diarization_logit_box, transcription_text_box, status_textbox])
 
 if __name__ == "__main__":
-    enable_share_tunnel_retries()
-    server_port = int(os.environ.get("GRADIO_SERVER_PORT", "7861"))
-    demo.launch(server_name="0.0.0.0", server_port=server_port, share=True)
+    running_on_space = bool(os.environ.get("SPACE_ID"))
+    if not running_on_space:
+        enable_share_tunnel_retries()
+    server_port = int(os.environ.get("PORT", os.environ.get("GRADIO_SERVER_PORT", "7860")))
+    demo.launch(server_name="0.0.0.0", server_port=server_port, share=not running_on_space)
 	
